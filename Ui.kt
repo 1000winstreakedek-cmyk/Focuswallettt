@@ -20,7 +20,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -34,12 +36,6 @@ val Muted = Color(0xFF9A9AA6)
 val Pink = Color(0xFFFF5C8A)
 val Blue = Color(0xFF2F6BFF)
 val Green = Color(0xFF4ADE80)
-
-fun fmtMin(m: Int): String = when {
-    m < 60 -> "${m}d"
-    m % 60 == 0 -> "${m / 60}s"
-    else -> "${m / 60}s ${m % 60}d"
-}
 
 fun clock(s: Long): String {
     val h = s / 3600
@@ -125,39 +121,120 @@ fun RowScope.Action(glyph: String, label: String, onClick: () -> Unit) {
     }
 }
 
-/** Gümüşü metal kart: kredi balansını göstərir. */
-@Composable
-fun MetalCard(credits: Int, modifier: Modifier = Modifier) {
-    val ink = Color(0xFF111214)
-    Box(
-        modifier.fillMaxWidth().aspectRatio(1.586f).clip(RoundedCornerShape(22.dp))
-            .background(
-                Brush.linearGradient(
-                    listOf(Color(0xFFF4F4F6), Color(0xFFB4B8C2), Color(0xFFECEDF0), Color(0xFF9AA0AC))
-                )
-            )
-    ) {
-        Canvas(Modifier.matchParentSize()) {
+// ───────────────────────── Kart dizaynları ─────────────────────────
+
+/** pattern: 0 = nazik çəpər xətlər, 1 = toxunma (weave), 2 = şəbəkə */
+data class CardDesign(
+    val id: String,
+    val name: String,
+    val price: Int,
+    val colors: List<Color>,
+    val stripe: Color,
+    val ink: Color,
+    val pattern: Int
+)
+
+object Cards {
+    val all = listOf(
+        CardDesign(
+            "silver", "Gümüş", 0,
+            listOf(Color(0xFFF4F4F6), Color(0xFFB4B8C2), Color(0xFFECEDF0), Color(0xFF9AA0AC)),
+            Color(0x12000000), Color(0xFF111214), 0
+        ),
+        CardDesign(
+            "black", "Qara", 12,
+            listOf(Color(0xFF2A2A2E), Color(0xFF0C0C0E), Color(0xFF232327), Color(0xFF050506)),
+            Color(0x16FFFFFF), Color.White, 0
+        ),
+        CardDesign(
+            "ocean", "Okean", 24,
+            listOf(Color(0xFF7FB2D9), Color(0xFF1F5F8B), Color(0xFF3F86B5), Color(0xFF123A57)),
+            Color(0x30FFFFFF), Color.White, 1
+        ),
+        CardDesign(
+            "ruby", "Yaqut", 24,
+            listOf(Color(0xFFF06A94), Color(0xFF9E1F4E), Color(0xFFD24A78), Color(0xFF5E0F2E)),
+            Color(0x30FFFFFF), Color.White, 1
+        ),
+        CardDesign(
+            "emerald", "Zümrüd", 36,
+            listOf(Color(0xFF6FD6A4), Color(0xFF127A52), Color(0xFF2FA878), Color(0xFF0A4A31)),
+            Color(0x28FFFFFF), Color.White, 2
+        ),
+        CardDesign(
+            "gold", "Qızıl", 60,
+            listOf(Color(0xFFF7E3A1), Color(0xFFC9A24B), Color(0xFFF1D98A), Color(0xFF8E6B1E)),
+            Color(0x18000000), Color(0xFF2B2108), 2
+        )
+    )
+
+    fun byId(id: String): CardDesign = all.firstOrNull { it.id == id } ?: all[0]
+}
+
+private fun DrawScope.drawPattern(d: CardDesign) {
+    when (d.pattern) {
+        1 -> {
             var x = -size.height
             while (x < size.width) {
-                drawLine(Color(0x12000000), Offset(x, size.height), Offset(x + size.height, 0f), 3f)
+                drawLine(d.stripe, Offset(x, size.height), Offset(x + size.height, 0f), 2f)
+                x += 9f
+            }
+            var b = size.width * 0.1f
+            repeat(2) {
+                drawLine(
+                    Color(0x22FFFFFF), Offset(b, size.height),
+                    Offset(b + size.height, 0f), size.width * 0.12f
+                )
+                b += size.width * 0.35f
+            }
+        }
+        2 -> {
+            var x = 0f
+            while (x < size.width) {
+                drawLine(d.stripe, Offset(x, 0f), Offset(x, size.height), 2f)
+                x += 28f
+            }
+            var y = 0f
+            while (y < size.height) {
+                drawLine(d.stripe, Offset(0f, y), Offset(size.width, y), 2f)
+                y += 28f
+            }
+        }
+        else -> {
+            var x = -size.height
+            while (x < size.width) {
+                drawLine(d.stripe, Offset(x, size.height), Offset(x + size.height, 0f), 3f)
                 x += 22f
             }
         }
+    }
+}
+
+/** Kredi kartı. design verilməsə, seçilmiş kart göstərilir. */
+@Composable
+fun MetalCard(credits: Int, modifier: Modifier = Modifier, design: CardDesign? = null) {
+    val ctx = LocalContext.current
+    val d = design ?: Cards.byId(Wallet.selectedCard(ctx))
+    val sub = d.ink.copy(alpha = 0.7f)
+    Box(
+        modifier.fillMaxWidth().aspectRatio(1.586f).clip(RoundedCornerShape(22.dp))
+            .background(Brush.linearGradient(d.colors))
+    ) {
+        Canvas(Modifier.matchParentSize()) { drawPattern(d) }
         Text(
             "FW", Modifier.align(Alignment.TopStart).padding(20.dp),
-            color = ink, fontSize = 22.sp, fontWeight = FontWeight.Black
+            color = d.ink, fontSize = 22.sp, fontWeight = FontWeight.Black
         )
         Column(Modifier.align(Alignment.CenterStart).padding(start = 20.dp)) {
             Row(verticalAlignment = Alignment.Bottom) {
-                Text("$credits", color = ink, fontSize = 44.sp, fontWeight = FontWeight.Bold)
-                Text(" kredit", Modifier.padding(bottom = 8.dp), color = ink, fontSize = 16.sp)
+                Text("$credits", color = d.ink, fontSize = 44.sp, fontWeight = FontWeight.Bold)
+                Text(" kredit", Modifier.padding(bottom = 8.dp), color = d.ink, fontSize = 16.sp)
             }
-            Text("= $credits dəq ekran vaxtı", color = Color(0xFF2A2C33), fontSize = 12.sp)
+            Text("5 dəq fokus = 1 kredit", color = sub, fontSize = 12.sp)
         }
         Text(
-            "FOKUSLA QAZAN", Modifier.align(Alignment.BottomStart).padding(20.dp),
-            color = Color(0xFF2A2C33), fontSize = 11.sp, letterSpacing = 2.sp
+            d.name.uppercase(), Modifier.align(Alignment.BottomStart).padding(20.dp),
+            color = sub, fontSize = 11.sp, letterSpacing = 2.sp
         )
         Box(
             Modifier.align(Alignment.CenterEnd).padding(end = 24.dp)
@@ -166,6 +243,8 @@ fun MetalCard(credits: Int, modifier: Modifier = Modifier) {
         )
     }
 }
+
+// ───────────────────────── Animasiya ─────────────────────────
 
 /** Kadr-kadr artan vaxt (saniyə). Əlavə kitabxana lazım deyil. */
 @Composable

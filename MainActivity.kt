@@ -14,10 +14,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -32,12 +30,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -47,15 +40,13 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
+import java.time.DayOfWeek
+import java.time.LocalDate
 import java.util.Date
 import java.util.Locale
-import kotlin.math.atan2
 import kotlin.math.ceil
-import kotlin.math.cos
-import kotlin.math.roundToInt
-import kotlin.math.sin
 
-enum class Tab { Home, Focus, Withdraw, Limit, History, System }
+enum class Tab { Home, Focus, Cards, Stats, History, System }
 
 class MainActivity : ComponentActivity() {
 
@@ -66,6 +57,11 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent { MaterialTheme(colorScheme = darkColorScheme()) { App() } }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        FocusWidget.refresh(this)
     }
 
     private fun loadApps(): List<Pair<String, String>> {
@@ -92,22 +88,20 @@ class MainActivity : ComponentActivity() {
 
     private fun stopFocus(): Int {
         stopService(Intent(this, FocusService::class.java))
-        val earned = (Wallet.balance(this) - Wallet.sessionBal(this)).coerceAtLeast(0)
-        if (earned > 0) Wallet.log(this, earned, "Fokus seansı")
-        return earned
+        return Wallet.sessionEarned(this)
     }
 
     @Composable
     private fun App() {
         val ctx = this
-        var tab by remember { mutableStateOf(Tab.Home) }
+        var tab by remember { mutableStateOf(if (FocusService.running) Tab.Focus else Tab.Home) }
         var credits by remember { mutableIntStateOf(0) }
-        var leftMin by remember { mutableIntStateOf(0) }
+        var streak by remember { mutableIntStateOf(0) }
+        var goal by remember { mutableIntStateOf(Wallet.goal(ctx)) }
         var focusing by remember { mutableStateOf(false) }
         var a11y by remember { mutableStateOf(false) }
         var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
         var real by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-        var withdrawInit by remember { mutableIntStateOf(15) }
         val apps = remember { loadApps() }
         val notifPerm = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -115,15 +109,26 @@ class MainActivity : ComponentActivity() {
 
         LaunchedEffect(Unit) {
             if (Build.VERSION.SDK_INT >= 33) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+            var prev = FocusService.running
             while (true) {
                 now = System.currentTimeMillis()
                 real = SystemClock.elapsedRealtime()
                 credits = Wallet.balance(ctx)
-                focusing = FocusService.running
+                streak = Wallet.streak(ctx)
+                val f = FocusService.running
+                focusing = f
                 a11y = a11yOn()
-                leftMin = if (Wallet.isUnlocked(ctx))
-                    ((Wallet.unlockUntil(ctx) - now) / 60_000L).toInt() + 1
-                else 0
+                // Pomodoro öz-özünə bitdisə, ana ekrana qayıt
+                if (prev && !f && tab == Tab.Focus) {
+                    val earned = Wallet.sessionEarned(ctx)
+                    Toast.makeText(
+                        ctx,
+                        if (earned > 0) "Seans bitdi: +$earned kredit" else "Seans bitdi",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    tab = Tab.Home
+                }
+                prev = f
                 delay(250)
             }
         }
@@ -132,36 +137,27 @@ class MainActivity : ComponentActivity() {
 
         when (tab) {
             Tab.Home -> HomeScreen(
-                credits, leftMin, a11y, focusing,
+                credits, streak, goal, a11y, focusing,
+                onGoal = { goal = it; Wallet.setGoal(ctx, it) },
                 onNav = { tab = it },
                 onFocus = { startFocus(); tab = Tab.Focus },
-                onRelock = { Wallet.relock(ctx) },
                 onA11y = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
             )
             Tab.Focus -> FocusScreen(
-                credits, Wallet.sessionStart(ctx), now, real, Wallet.sessionBal(ctx), focusing,
+                credits, Wallet.sessionStart(ctx), now, real, focusing, goal,
                 onStop = {
                     val earned = stopFocus()
-                    if (earned > 0) {
-                        withdrawInit = earned.coerceAtMost(999)
-                        tab = Tab.Withdraw
-                    } else {
-                        Toast.makeText(ctx, "Bu seansda kredit qazanılmadı", Toast.LENGTH_SHORT).show()
-                        tab = Tab.Home
-                    }
+                    Toast.makeText(
+                        ctx,
+                        if (earned > 0) "$earned kredit qazandın" else "Bu seansda kredit qazanılmadı",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    tab = Tab.Home
                 },
                 onBack = { tab = Tab.Home }
             )
-            Tab.Withdraw -> WithdrawScreen(
-                credits, withdrawInit,
-                onClose = { tab = Tab.Home },
-                onConfirm = { m ->
-                    val e = Wallet.spend(ctx, m)
-                    if (e == null) tab = Tab.Home
-                    e
-                }
-            )
-            Tab.Limit -> LimitScreen(onBack = { tab = Tab.Home })
+            Tab.Cards -> CardsScreen(credits, onBack = { tab = Tab.Home })
+            Tab.Stats -> StatsScreen(onBack = { tab = Tab.Home })
             Tab.History -> HistoryScreen(onBack = { tab = Tab.Home })
             Tab.System -> SystemScreen(
                 a11y, apps,
@@ -176,31 +172,50 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun HomeScreen(
-    credits: Int, leftMin: Int, a11y: Boolean, focusing: Boolean,
-    onNav: (Tab) -> Unit, onFocus: () -> Unit, onRelock: () -> Unit, onA11y: () -> Unit
+    credits: Int, streak: Int, goal: Int, a11y: Boolean, focusing: Boolean,
+    onGoal: (Int) -> Unit, onNav: (Tab) -> Unit, onFocus: () -> Unit, onA11y: () -> Unit
 ) {
     Page {
         Header("FocusWallet", left = "⚙", onLeft = { onNav(Tab.System) })
         Spacer(Modifier.height(12.dp))
         MetalCard(credits)
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
         Text(
-            if (leftMin > 0) "Kilid açıqdır · $leftMin dəq qalıb" else "Bloklu tətbiqlər kilidlidir",
-            Modifier.align(Alignment.CenterHorizontally), color = Muted, fontSize = 13.sp
+            "🔥 $streak gün seriya", Modifier.align(Alignment.CenterHorizontally),
+            color = Color.White, fontSize = 14.sp
         )
         Spacer(Modifier.height(12.dp))
         Row(Modifier.fillMaxWidth()) {
             Action("≡", "Tarixçə") { onNav(Tab.History) }
-            Action("↓", "Xərclə") { onNav(Tab.Withdraw) }
-            Action("⊘", "Limit") { onNav(Tab.Limit) }
+            Action("▣", "Kartlar") { onNav(Tab.Cards) }
+            Action("◔", "Statistika") { onNav(Tab.Stats) }
         }
         Spacer(Modifier.weight(1f))
+        if (!focusing) {
+            Text("Fokus rejimi", color = Muted, fontSize = 12.sp)
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(0 to "Sərbəst", 25 to "25 dəq", 45 to "45 dəq", 60 to "60 dəq").forEach { (v, l) ->
+                    val sel = goal == v
+                    Box(
+                        Modifier.weight(1f).clip(CircleShape)
+                            .background(if (sel) Color.White else Color(0x22FFFFFF))
+                            .clickable { onGoal(v) }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) { Text(l, color = if (sel) Color.Black else Color.White, fontSize = 13.sp) }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (goal > 0) "Pomodoro: bitəndə +${Wallet.pomodoroBonus(goal)} bonus kredit"
+                else "5 dəq fokus = 1 kredit",
+                Modifier.fillMaxWidth(), color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(14.dp))
+        }
         if (!a11y) {
             Pill("Accessibility icazəsi ver", filled = false, onClick = onA11y)
-            Spacer(Modifier.height(10.dp))
-        }
-        if (leftMin > 0) {
-            Pill("Yenidən kilidlə", filled = false, onClick = onRelock)
             Spacer(Modifier.height(10.dp))
         }
         Pill(if (focusing) "Fokusa qayıt" else "Fokusa başla", onClick = onFocus)
@@ -212,9 +227,10 @@ fun HomeScreen(
 
 @Composable
 fun FocusScreen(
-    credits: Int, startedAt: Long, now: Long, real: Long, sessionBal: Int, running: Boolean,
+    credits: Int, startedAt: Long, now: Long, real: Long, running: Boolean, goal: Int,
     onStop: () -> Unit, onBack: () -> Unit
 ) {
+    val ctx = LocalContext.current
     // Fokus ekranı açıq olanda ekran sönməsin ki, animasiya görünsün
     val view = LocalView.current
     DisposableEffect(Unit) {
@@ -227,7 +243,10 @@ fun FocusScreen(
     val warnSec = ceil((FocusState.warnEnd - real).coerceAtLeast(0L) / 1000.0).toInt().coerceAtLeast(1)
     val frac = if (running) ((real - FocusState.minuteStart).coerceAtLeast(0L) % 60_000L) / 60_000f else 0f
     val sec = if (running && startedAt > 0) ((now - startedAt) / 1000).coerceAtLeast(0) else 0L
+    val shown = if (goal > 0) (goal * 60L - sec).coerceAtLeast(0L) else sec
     val alert = running && phase != FocusState.IDLE
+    val untilCredit = Wallet.MIN_PER_CREDIT - Wallet.pending(ctx)
+    val earned = Wallet.sessionEarned(ctx)
 
     Page(glow = true, glowColor = if (alert) Color(0x66FF3B5C) else Color(0x66127A8C)) {
         Header("Fokus", left = "←", onLeft = onBack)
@@ -247,12 +266,12 @@ fun FocusScreen(
                     fontSize = 64.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center
                 )
                 Text(
-                    "Yerə qoy, yoxsa bu dəqiqənin krediti itəcək.", Modifier.fillMaxWidth(),
+                    "Yerə qoy, yoxsa bu dəqiqə sayılmayacaq.", Modifier.fillMaxWidth(),
                     color = Muted, fontSize = 14.sp, textAlign = TextAlign.Center
                 )
             } else {
                 Text(
-                    "Bu dəqiqənin krediti itdi", Modifier.fillMaxWidth(), color = Color.White,
+                    "Bu dəqiqə sayılmadı", Modifier.fillMaxWidth(), color = Color.White,
                     fontSize = 26.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(8.dp))
@@ -262,18 +281,25 @@ fun FocusScreen(
                 )
             }
         } else {
+            if (goal > 0) {
+                Text(
+                    "Pomodoro · $goal dəq", Modifier.align(Alignment.CenterHorizontally),
+                    color = Muted, fontSize = 13.sp
+                )
+                Spacer(Modifier.height(4.dp))
+            }
             Text(
-                clock(sec), Modifier.align(Alignment.CenterHorizontally),
+                clock(shown), Modifier.align(Alignment.CenterHorizontally),
                 color = Color.White, fontSize = 72.sp, fontWeight = FontWeight.Bold
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                "Ekran vaxtı qazanılır…", Modifier.align(Alignment.CenterHorizontally),
+                "Fokus davam edir…", Modifier.align(Alignment.CenterHorizontally),
                 color = Color(0xFFD0D0D8), fontSize = 16.sp
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                "+${(credits - sessionBal).coerceAtLeast(0)} kredit bu seansda",
+                "+$earned kredit bu seansda · növbəti kreditə $untilCredit dəq",
                 Modifier.align(Alignment.CenterHorizontally), color = Muted, fontSize = 13.sp
             )
             Spacer(Modifier.height(16.dp))
@@ -289,7 +315,7 @@ fun FocusScreen(
             if (lost) {
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Bu dəqiqə itib", Modifier.align(Alignment.CenterHorizontally),
+                    "Bu dəqiqə sayılmayacaq", Modifier.align(Alignment.CenterHorizontally),
                     color = Pink, fontSize = 13.sp
                 )
             }
@@ -298,7 +324,7 @@ fun FocusScreen(
         MetalCard(credits)
         Spacer(Modifier.height(14.dp))
         Text(
-            "Telefonu masaya qoy. Qaldırsan 5 saniyə titrəyəcək, buraxmasan dəqiqə itəcək.",
+            "Telefonu masaya qoy. Qaldırsan 5 saniyə titrəyəcək, buraxmasan dəqiqə sayılmaz. Bloklu tətbiqlər fokus bitənə qədər bağlıdır.",
             Modifier.fillMaxWidth(), color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(14.dp))
@@ -307,148 +333,133 @@ fun FocusScreen(
     }
 }
 
-// ───────────────────────── Xərclə ─────────────────────────
+// ───────────────────────── Kartlar ─────────────────────────
 
 @Composable
-fun WithdrawScreen(credits: Int, initial: Int, onClose: () -> Unit, onConfirm: (Int) -> String?) {
+fun CardsScreen(credits: Int, onBack: () -> Unit) {
     val ctx = LocalContext.current
-    var minutes by remember(initial) { mutableIntStateOf(initial) }
-    var fresh by remember { mutableStateOf(true) }
+    var owned by remember { mutableStateOf(Wallet.ownedCards(ctx)) }
+    var sel by remember { mutableStateOf(Wallet.selectedCard(ctx)) }
     Page {
-        Header("Xərclə", "Balans: $credits kredit", left = "×", onLeft = onClose)
-        Spacer(Modifier.weight(1f))
-        Row(Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.Bottom) {
-            Text("$minutes", color = Color.White, fontSize = 64.sp, fontWeight = FontWeight.Bold)
-            Text(" dəq", Modifier.padding(bottom = 10.dp), color = Muted, fontSize = 28.sp)
-        }
-        Spacer(Modifier.height(8.dp))
-        Box(
-            Modifier.align(Alignment.CenterHorizontally).clip(CircleShape)
-                .background(Color(0x22FFFFFF)).padding(horizontal = 14.dp, vertical = 8.dp)
-        ) { Text("1 kredit / dəqiqə", color = Color(0xFFD0D0D8), fontSize = 12.sp) }
-        Spacer(Modifier.weight(1f))
-
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(15 to "15d", 30 to "30d", 60 to "1s", 120 to "2s", 240 to "4s").forEach { (v, l) ->
-                val sel = minutes == v
-                Box(
-                    Modifier.weight(1f).clip(CircleShape)
-                        .background(if (sel) Color.White else Color(0x22FFFFFF))
-                        .clickable { minutes = v; fresh = true }
-                        .padding(vertical = 10.dp),
-                    contentAlignment = Alignment.Center
-                ) { Text(l, color = if (sel) Color.Black else Color.White, fontSize = 13.sp) }
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        listOf(
-            listOf("1", "2", "3"), listOf("4", "5", "6"),
-            listOf("7", "8", "9"), listOf("", "0", "⌫")
-        ).forEach { row ->
-            Row(Modifier.fillMaxWidth()) {
-                row.forEach { k ->
-                    Box(
-                        Modifier.weight(1f).height(56.dp).clickable(enabled = k.isNotEmpty()) {
-                            if (k == "⌫") {
-                                minutes /= 10
-                                fresh = false
-                            } else {
-                                val d = k.toInt()
-                                val next = if (fresh) d else minutes * 10 + d
-                                minutes = if (next > 999) minutes else next
-                                fresh = false
-                            }
-                        },
-                        contentAlignment = Alignment.Center
-                    ) { Text(k, color = Color.White, fontSize = 26.sp) }
+        Header("Kartlar", "Balans: $credits kredit", left = "←", onLeft = onBack)
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(22.dp),
+            contentPadding = PaddingValues(bottom = 24.dp)
+        ) {
+            items(Cards.all, key = { it.id }) { d ->
+                val isOwned = d.id in owned
+                val isSel = d.id == sel
+                val active = !isSel && (isOwned || credits >= d.price)
+                val label = when {
+                    isSel -> "Seçilib ✓"
+                    isOwned -> "Seç"
+                    else -> "Al"
+                }
+                Column {
+                    MetalCard(credits, design = d)
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(d.name, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (d.price == 0) "Pulsuz" else "${d.price} kredit",
+                                color = Muted, fontSize = 12.sp
+                            )
+                        }
+                        Box(
+                            Modifier.clip(CircleShape)
+                                .background(if (active) Color.White else Color(0x22FFFFFF))
+                                .clickable(enabled = !isSel) {
+                                    if (!isOwned) {
+                                        val e = Wallet.buyCard(ctx, d.id, d.name, d.price)
+                                        if (e != null) Toast.makeText(ctx, e, Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Wallet.selectCard(ctx, d.id)
+                                    }
+                                    owned = Wallet.ownedCards(ctx)
+                                    sel = Wallet.selectedCard(ctx)
+                                }
+                                .padding(horizontal = 20.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                label,
+                                color = if (active) Color.Black else Color.White,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
-        Pill("Aç") {
-            val err = onConfirm(minutes)
-            if (err != null) Toast.makeText(ctx, err, Toast.LENGTH_SHORT).show()
-        }
-        Spacer(Modifier.height(16.dp))
     }
 }
 
-// ───────────────────────── Gündəlik limit ─────────────────────────
+// ───────────────────────── Statistika və streak ─────────────────────────
+
+private fun dayLabel(d: LocalDate): String = when (d.dayOfWeek) {
+    DayOfWeek.MONDAY -> "B.e"
+    DayOfWeek.TUESDAY -> "Ç.a"
+    DayOfWeek.WEDNESDAY -> "Ç"
+    DayOfWeek.THURSDAY -> "C.a"
+    DayOfWeek.FRIDAY -> "C"
+    DayOfWeek.SATURDAY -> "Ş"
+    DayOfWeek.SUNDAY -> "B"
+}
 
 @Composable
-fun LimitScreen(onBack: () -> Unit) {
+fun StatsScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
-    var v by remember { mutableIntStateOf(Wallet.dailyLimit(ctx)) }
-    val maxV = 480
+    val week = remember { Wallet.week(ctx) }
+    val streak = remember { Wallet.streak(ctx) }
+    val today = remember { Wallet.minutesOn(ctx, LocalDate.now()) }
+    val maxV = maxOf(week.maxOf { it.second }, 30)
     Page {
-        Header("", left = "←", onLeft = onBack)
-        Text("Gündəlik limit", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "Gündə maksimum açıla bilən ekran vaxtı. Bu gün ${Wallet.spentToday(ctx)} dəq istifadə olunub.",
-            color = Muted, fontSize = 13.sp
-        )
-        Spacer(Modifier.height(24.dp))
+        Header("Statistika", left = "←", onLeft = onBack)
         Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(Panel).padding(20.dp),
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Panel).padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("Limiti seç", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text("🔥", fontSize = 40.sp)
+            Text("$streak", color = Color.White, fontSize = 56.sp, fontWeight = FontWeight.Bold)
+            Text("gün ardıcıl seriya", color = Muted, fontSize = 14.sp)
+            Spacer(Modifier.height(6.dp))
             Text(
-                "Dairəni sürüşdür. Hər dəqiqə 1 kredi xərcləyir.",
+                "Seriya üçün gündə ən azı ${Wallet.STREAK_MIN} dəq fokus et",
                 color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center
             )
-            Spacer(Modifier.height(16.dp))
-            Box(
-                Modifier.size(260.dp).pointerInput(Unit) {
-                    fun upd(p: Offset) {
-                        val cx = size.width / 2f
-                        val cy = size.height / 2f
-                        var deg = Math.toDegrees(
-                            atan2((p.y - cy).toDouble(), (p.x - cx).toDouble())
-                        ) + 90.0
-                        if (deg < 0) deg += 360.0
-                        val m = (deg / 360.0 * maxV / 15.0).roundToInt() * 15
-                        v = m.coerceIn(15, maxV)
-                    }
-                    detectDragGestures(
-                        onDragStart = { upd(it) },
-                        onDrag = { change, _ -> upd(change.position) }
-                    )
-                },
-                contentAlignment = Alignment.Center
+        }
+        Spacer(Modifier.height(16.dp))
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Panel).padding(20.dp)
+        ) {
+            Text("Son 7 gün (dəq)", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(12.dp))
+            Row(
+                Modifier.fillMaxWidth().height(150.dp),
+                verticalAlignment = Alignment.Bottom
             ) {
-                Canvas(Modifier.fillMaxSize()) {
-                    val stroke = 36.dp.toPx()
-                    val d = size.minDimension - stroke
-                    val tl = Offset(stroke / 2, stroke / 2)
-                    val arcSize = Size(d, d)
-                    drawArc(Color(0xFF2C2C31), -90f, 360f, false, tl, arcSize, style = Stroke(stroke))
-                    val sweep = 360f * v / maxV
-                    drawArc(
-                        Pink, -90f, sweep, false, tl, arcSize,
-                        style = Stroke(stroke, cap = StrokeCap.Round)
-                    )
-                    val ang = Math.toRadians((-90f + sweep).toDouble())
-                    val r = d / 2
-                    val c = Offset(
-                        size.width / 2 + r * cos(ang).toFloat(),
-                        size.height / 2 + r * sin(ang).toFloat()
-                    )
-                    drawCircle(Color.White, stroke / 2 - 5f, c)
-                }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(fmtMin(v), color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Bold)
-                    Text("$v kredit", color = Muted, fontSize = 13.sp)
+                week.forEach { (d, m) ->
+                    Column(
+                        Modifier.weight(1f),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        Text("$m", color = Muted, fontSize = 10.sp)
+                        Spacer(Modifier.height(4.dp))
+                        Box(
+                            Modifier.width(18.dp)
+                                .height(maxOf(3f, 90f * m / maxV).dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (m >= Wallet.STREAK_MIN) Pink else Color(0xFF3A3A40))
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(dayLabel(d), color = Muted, fontSize = 11.sp)
+                    }
                 }
             }
         }
-        Spacer(Modifier.weight(1f))
-        Pill("Yadda saxla") {
-            Wallet.setDailyLimit(ctx, v)
-            onBack()
-        }
         Spacer(Modifier.height(16.dp))
+        Text("Bu gün: $today dəq fokus", color = Muted, fontSize = 13.sp)
     }
 }
 
@@ -519,7 +530,7 @@ fun SystemScreen(
                 }
                 Spacer(Modifier.height(16.dp))
                 Text(
-                    "Bloklanacaq tətbiqlər", color = Color.White,
+                    "Fokus zamanı bloklanacaq tətbiqlər", color = Color.White,
                     fontSize = 17.sp, fontWeight = FontWeight.SemiBold
                 )
             }

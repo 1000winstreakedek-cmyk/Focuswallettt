@@ -27,11 +27,13 @@ import kotlin.math.sqrt
 object FocusState {
     const val IDLE = 0   // telefon yerindədir
     const val WARN = 1   // əldə qaldırılıb: 5 san titrəyir, "burax" animasiyası
-    const val LOST = 2   // 5 san-də buraxılmadı: bu dəqiqənin krediti itdi
+    const val LOST = 2   // 5 san-də buraxılmadı: bu dəqiqə itdi
     @Volatile var phase = IDLE
     @Volatile var warnEnd = 0L
     @Volatile var minuteStart = 0L
     @Volatile var minuteLost = false
+    @Volatile var lockShownAt = 0L      // kilid ekranı axırıncı dəfə nə vaxt göstərilib
+    @Volatile var lockVisible = false   // kilid ekranı indi açıqdır
 }
 
 // ---- Həssaslıq ayarları (lazım olsa bunları dəyiş) ----
@@ -40,7 +42,7 @@ private const val STILL_T = 0.12f   // bundan az = telefon yerindədir
 private const val VERIFY_T = 0.18f  // titrəmə bitəndən sonra orta hərəkət bundan azdırsa, buraxılıb sayılır
 private const val WARN_MS = 5000L
 
-/** Fokus seansı: telefon yerində dayanırsa hər dəqiqə 1 kredi verir. */
+/** Fokus seansı: telefon yerində dayanırsa 5 dəqiqə = 1 kredi. */
 class FocusService : Service(), SensorEventListener {
     companion object {
         @Volatile var running = false
@@ -49,6 +51,8 @@ class FocusService : Service(), SensorEventListener {
     private val h = Handler(Looper.getMainLooper())
     private var wake: PowerManager.WakeLock? = null
     private var vib: Vibrator? = null
+    private var goal = 0
+    private var minutesElapsed = 0
 
     private val last = FloatArray(3)
     private var hasLast = false
@@ -59,15 +63,38 @@ class FocusService : Service(), SensorEventListener {
     private var vSum = 0f
     private var vN = 0
 
-    // Hər dəqiqənin sonunda: itməyibsə 1 kredi
+    // Hər dəqiqənin sonunda: itməyibsə fokus dəqiqəsi sayılır
     private val minuteTick = object : Runnable {
         override fun run() {
-            if (!FocusState.minuteLost) Wallet.add(this@FocusService, 1)
+            minutesElapsed++
+            if (!FocusState.minuteLost) Wallet.addFocusMinute(this@FocusService)
             // hələ də əldədirsə yeni dəqiqə də itmiş sayılır
             FocusState.minuteLost = FocusState.phase == FocusState.LOST
             FocusState.minuteStart = SystemClock.elapsedRealtime()
+            FocusWidget.refresh(this@FocusService)
+            if (goal > 0 && minutesElapsed >= goal) {
+                complete()
+                return
+            }
             h.postDelayed(this, 60_000)
         }
+    }
+
+    private fun complete() {
+        val bonus = Wallet.pomodoroBonus(goal)
+        Wallet.addBonus(this, bonus)
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel("done", "Bitdi", NotificationManager.IMPORTANCE_DEFAULT)
+        )
+        val n = Notification.Builder(this, "done")
+            .setContentTitle("Pomodoro bitdi!")
+            .setContentText("+$bonus bonus kredit. İndi fasilə verə bilərsən.")
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(2, n)
+        stopSelf()
     }
 
     private val endWarn = Runnable {
@@ -107,6 +134,19 @@ class FocusService : Service(), SensorEventListener {
         h.postDelayed(endWarn, WARN_MS)
     }
 
+    /** Kilid ekranı açılanda xəbərdarlığı (titrəmə + animasiya) ləğv edir. */
+    private fun cancelWarn() {
+        h.removeCallbacks(endWarn)
+        h.removeCallbacks(beginVerify)
+        h.removeCallbacks(finishVerify)
+        vib?.cancel()
+        verifying = false
+        FocusState.phase = FocusState.IDLE
+        movingSince = 0L
+        jitter = 0f
+        hasLast = false
+    }
+
     override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
@@ -114,7 +154,7 @@ class FocusService : Service(), SensorEventListener {
         )
         val n = Notification.Builder(this, "focus")
             .setContentTitle("Fokus seansı davam edir")
-            .setContentText("Telefonu yerində saxla: hər dəqiqə 1 kredi")
+            .setContentText("Telefonu yerində saxla: 5 dəqiqə = 1 kredi")
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .build()
         ServiceCompat.startForeground(this, 1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -123,9 +163,11 @@ class FocusService : Service(), SensorEventListener {
             FocusState.phase = FocusState.IDLE
             FocusState.minuteLost = false
             FocusState.minuteStart = SystemClock.elapsedRealtime()
+            goal = Wallet.goal(this)
+            minutesElapsed = 0
             running = true
 
-            // Ekran sönəndə CPU yatmasın deyə (əks halda taymer və sensor dayanırdı)
+            // Ekran sönəndə CPU yatmasın (əks halda taymer və sensor dayanırdı)
             wake = getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "focuswallet:focus")
                 .apply { acquire(4 * 60 * 60 * 1000L) }
@@ -136,6 +178,7 @@ class FocusService : Service(), SensorEventListener {
                 sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
             }
             h.postDelayed(minuteTick, 60_000)
+            FocusWidget.refresh(this)
         }
         return START_STICKY
     }
@@ -154,6 +197,18 @@ class FocusService : Service(), SensorEventListener {
         val dz = z - last[2]
         last[0] = x; last[1] = y; last[2] = z
         val d = sqrt(dx * dx + dy * dy + dz * dz)
+
+        // Bloklu tətbiq kilidi açıqdırsa titrəmə/animasiya olmasın
+        val lockActive = FocusState.lockVisible ||
+            SystemClock.elapsedRealtime() - FocusState.lockShownAt < 8000
+        if (lockActive) {
+            if (FocusState.phase == FocusState.WARN) cancelWarn()
+            if (FocusState.phase != FocusState.LOST) {
+                movingSince = 0L
+                jitter = 0f
+                return
+            }
+        }
 
         // Telefon titrəyərkən öz titrəməsini hərəkət saymasın
         if (FocusState.phase == FocusState.WARN && !verifying) return
@@ -191,6 +246,12 @@ class FocusService : Service(), SensorEventListener {
         wake?.takeIf { it.isHeld }?.release()
         FocusState.phase = FocusState.IDLE
         FocusState.minuteLost = false
+
+        val earned = Wallet.sessionEarned(this)
+        if (earned > 0) {
+            Wallet.log(this, earned, if (goal > 0) "Pomodoro $goal dəq" else "Fokus seansı")
+        }
+        FocusWidget.refresh(this)
         super.onDestroy()
     }
 

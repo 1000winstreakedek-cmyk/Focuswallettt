@@ -5,61 +5,92 @@ import java.time.LocalDate
 
 data class Tx(val time: Long, val delta: Int, val label: String)
 
-/** Kredi cüzdanı, gündəlik limit, tarixçə və blok siyahısı. */
+/** Kredi, fokus statistikası, streak, kartlar və blok siyahısı. */
 object Wallet {
+    const val MIN_PER_CREDIT = 5      // 5 dəq fokus = 1 kredi
+    const val STREAK_MIN = 5          // gündə ən azı bu qədər dəq fokus = seriya günü
+
     private fun p(c: Context) = c.getSharedPreferences("wallet", Context.MODE_PRIVATE)
 
     fun balance(c: Context) = p(c).getInt("credits", 0)
-    fun add(c: Context, n: Int) = p(c).edit().putInt("credits", balance(c) + n).apply()
-
-    fun unlockUntil(c: Context) = p(c).getLong("unlock_until", 0L)
-    fun isUnlocked(c: Context) = System.currentTimeMillis() < unlockUntil(c)
-
-    // ---- gündəlik limit (dəqiqə) ----
-    fun dailyLimit(c: Context) = p(c).getInt("limit", 90)
-    fun setDailyLimit(c: Context, m: Int) = p(c).edit().putInt("limit", m).apply()
-
-    fun spentToday(c: Context): Int {
-        val d = LocalDate.now().toString()
-        return if (p(c).getString("spent_day", "") == d) p(c).getInt("spent", 0) else 0
-    }
-
-    private fun addSpent(c: Context, delta: Int) {
-        val v = (spentToday(c) + delta).coerceAtLeast(0)
-        p(c).edit().putString("spent_day", LocalDate.now().toString()).putInt("spent", v).apply()
-    }
-
-    /** 1 dəqiqə = 1 kredi. Uğurlu olarsa null, olmazsa xəta mətni qaytarır. */
-    fun spend(c: Context, minutes: Int): String? {
-        if (minutes <= 0) return "Müddət seç"
-        if (balance(c) < minutes) return "Kredit çatmır"
-        if (spentToday(c) + minutes > dailyLimit(c)) return "Gündəlik limit dolub"
-        val base = maxOf(System.currentTimeMillis(), unlockUntil(c))
-        p(c).edit()
-            .putInt("credits", balance(c) - minutes)
-            .putLong("unlock_until", base + minutes * 60_000L)
-            .apply()
-        addSpent(c, minutes)
-        log(c, -minutes, "$minutes dəq açıldı")
-        return null
-    }
-
-    /** Erkən kilidləmə: istifadə olunmayan dəqiqələr krediti geri qayıdır. */
-    fun relock(c: Context) {
-        val left = ((unlockUntil(c) - System.currentTimeMillis()) / 60_000L).toInt()
-        if (left > 0) {
-            add(c, left)
-            addSpent(c, -left)
-            log(c, left, "Erkən kilid: geri qaytarıldı")
-        }
-        p(c).edit().putLong("unlock_until", 0L).apply()
-    }
+    fun pending(c: Context) = p(c).getInt("pending", 0)
 
     // ---- fokus seansı ----
     fun startSession(c: Context) =
-        p(c).edit().putLong("s_start", System.currentTimeMillis()).putInt("s_bal", balance(c)).apply()
+        p(c).edit().putLong("s_start", System.currentTimeMillis()).putInt("s_earned", 0).apply()
     fun sessionStart(c: Context) = p(c).getLong("s_start", 0L)
-    fun sessionBal(c: Context) = p(c).getInt("s_bal", 0)
+    fun sessionEarned(c: Context) = p(c).getInt("s_earned", 0)
+
+    /** Düzgün keçmiş 1 fokus dəqiqəsi. 5 dəqiqə yığılanda 1 kredi verir. */
+    fun addFocusMinute(c: Context): Boolean {
+        val key = "d_" + LocalDate.now()
+        var pend = pending(c) + 1
+        var gained = 0
+        if (pend >= MIN_PER_CREDIT) {
+            pend -= MIN_PER_CREDIT
+            gained = 1
+        }
+        p(c).edit()
+            .putInt(key, p(c).getInt(key, 0) + 1)
+            .putInt("pending", pend)
+            .putInt("credits", balance(c) + gained)
+            .putInt("s_earned", sessionEarned(c) + gained)
+            .apply()
+        return gained > 0
+    }
+
+    fun addBonus(c: Context, n: Int) {
+        p(c).edit()
+            .putInt("credits", balance(c) + n)
+            .putInt("s_earned", sessionEarned(c) + n)
+            .apply()
+    }
+
+    // ---- Pomodoro ----
+    fun goal(c: Context) = p(c).getInt("goal", 0)          // 0 = sərbəst
+    fun setGoal(c: Context, m: Int) = p(c).edit().putInt("goal", m).apply()
+    fun pomodoroBonus(goalMin: Int) = maxOf(1, goalMin / 10)
+
+    // ---- statistika və streak ----
+    fun minutesOn(c: Context, d: LocalDate) = p(c).getInt("d_$d", 0)
+
+    fun streak(c: Context): Int {
+        var d = LocalDate.now()
+        if (minutesOn(c, d) < STREAK_MIN) d = d.minusDays(1)
+        var n = 0
+        while (minutesOn(c, d) >= STREAK_MIN && n < 3650) {
+            n++
+            d = d.minusDays(1)
+        }
+        return n
+    }
+
+    fun week(c: Context): List<Pair<LocalDate, Int>> =
+        (6 downTo 0).map {
+            val d = LocalDate.now().minusDays(it.toLong())
+            d to minutesOn(c, d)
+        }
+
+    // ---- kartlar ----
+    fun ownedCards(c: Context): Set<String> =
+        HashSet(p(c).getStringSet("cards", setOf("silver")) ?: setOf("silver"))
+    fun selectedCard(c: Context): String = p(c).getString("card", "silver") ?: "silver"
+    fun selectCard(c: Context, id: String) {
+        if (id in ownedCards(c)) p(c).edit().putString("card", id).apply()
+    }
+
+    /** Uğurlu olarsa null, olmazsa xəta mətni. */
+    fun buyCard(c: Context, id: String, name: String, price: Int): String? {
+        if (id in ownedCards(c)) return null
+        if (balance(c) < price) return "Kredit çatmır"
+        p(c).edit()
+            .putInt("credits", balance(c) - price)
+            .putStringSet("cards", HashSet(ownedCards(c) + id))
+            .putString("card", id)
+            .apply()
+        log(c, -price, "$name kartı alındı")
+        return null
+    }
 
     // ---- tarixçə ----
     fun log(c: Context, delta: Int, label: String) {

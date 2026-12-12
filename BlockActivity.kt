@@ -2,7 +2,6 @@ package app.focuswallet
 
 import android.content.Intent
 import android.os.Bundle
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
@@ -16,9 +15,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+/** Fokus zamanı bloklu tətbiq açılanda göstərilən ekran. */
 class BlockActivity : ComponentActivity() {
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
@@ -40,18 +41,14 @@ class BlockActivity : ComponentActivity() {
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Kredi xərclə və ya fokusla qazan",
-                        Modifier.align(Alignment.CenterHorizontally), color = Muted, fontSize = 14.sp
+                        "Fokus davam edir. Bu tətbiq fokus bitəndən sonra açılacaq.",
+                        Modifier.fillMaxWidth(), color = Muted, fontSize = 14.sp,
+                        textAlign = TextAlign.Center
                     )
                     Spacer(Modifier.height(28.dp))
                     MetalCard(Wallet.balance(ctx))
                     Spacer(Modifier.weight(1f))
-                    Pill("5 dəq aç (5 kredit)") {
-                        val e = Wallet.spend(ctx, 5)
-                        if (e == null) finish() else Toast.makeText(ctx, e, Toast.LENGTH_SHORT).show()
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Pill("Fokusa başla", filled = false) {
+                    Pill("Fokusa qayıt") {
                         startActivity(Intent(ctx, MainActivity::class.java))
                         finish()
                     }
@@ -61,6 +58,16 @@ class BlockActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        FocusState.lockVisible = true
+    }
+
+    override fun onStop() {
+        FocusState.lockVisible = false
+        super.onStop()
     }
 
     private fun goHome() {

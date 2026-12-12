@@ -4,13 +4,13 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 
-/** Ön plandakı tətbiq bloklu siyahıdadırsa və kilid açıq deyilsə, kilid ekranını göstərir. */
+/** Yalnız fokus davam edərkən: bloklu tətbiq açılsa kilid ekranı göstərir. */
 class BlockerService : AccessibilityService() {
     private val h = Handler(Looper.getMainLooper())
 
-    // Açıq müddət bitəndə istifadəçi hələ də həmin tətbiqdədirsə tutmaq üçün
     private val tick = object : Runnable {
         override fun run() {
             enforce(rootInActiveWindow?.packageName?.toString())
@@ -33,8 +33,9 @@ class BlockerService : AccessibilityService() {
 
     private fun enforce(pkg: String?) {
         if (pkg == null || pkg == packageName) return
-        if (Wallet.isUnlocked(this)) return
+        if (!FocusService.running) return            // fokus yoxdursa heç nə bloklanmır
         if (pkg in Wallet.blocked(this)) {
+            FocusState.lockShownAt = SystemClock.elapsedRealtime()
             startActivity(
                 Intent(this, BlockActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
