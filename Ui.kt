@@ -8,15 +8,24 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.PI
+import kotlin.math.sin
 
 val Ink = Color(0xFF05060A)
 val Navy = Color(0xFF1B2347)
@@ -41,12 +50,16 @@ fun clock(s: Long): String {
 
 /** Qaradan tünd lacivərdə keçən fon (istəsən mərkəzdə parıltı ilə). */
 @Composable
-fun Page(glow: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
+fun Page(
+    glow: Boolean = false,
+    glowColor: Color = Color(0x66127A8C),
+    content: @Composable ColumnScope.() -> Unit
+) {
     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Ink, Ink, Navy)))) {
         if (glow) {
             Box(
                 Modifier.fillMaxSize()
-                    .background(Brush.radialGradient(listOf(Color(0x66127A8C), Color.Transparent)))
+                    .background(Brush.radialGradient(listOf(glowColor, Color.Transparent)))
             )
         }
         Column(
@@ -151,5 +164,44 @@ fun MetalCard(credits: Int, modifier: Modifier = Modifier) {
                 .size(width = 44.dp, height = 34.dp)
                 .clip(RoundedCornerShape(6.dp)).background(Color(0x66FFFFFF))
         )
+    }
+}
+
+/** Kadr-kadr artan vaxt (saniyə). Əlavə kitabxana lazım deyil. */
+@Composable
+fun frameTime(): Float {
+    var t by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        var start = 0L
+        while (true) {
+            withFrameNanos { n ->
+                if (start == 0L) start = n
+                t = (n - start) / 1_000_000_000f
+            }
+        }
+    }
+    return t
+}
+
+/** "Telefonu burax" animasiyası: döyünən dairə + titrəyən telefon. */
+@Composable
+fun PhoneShake(color: Color, shake: Boolean) {
+    val t = frameTime()
+    val twoPi = (2 * PI).toFloat()
+    val rot = if (shake) sin(t * twoPi * 8f) * 9f else 0f
+    val pulse = 1f + 0.12f * sin(t * twoPi * 1.5f)
+    Box(Modifier.size(200.dp), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.size(200.dp)
+                .graphicsLayer { scaleX = pulse; scaleY = pulse }
+                .clip(CircleShape).background(color.copy(alpha = 0.16f))
+        )
+        Box(
+            Modifier.size(width = 70.dp, height = 120.dp)
+                .graphicsLayer { rotationZ = rot }
+                .clip(RoundedCornerShape(16.dp)).background(Color(0xFFEDEDF0)).padding(5.dp)
+        ) {
+            Box(Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)).background(Color(0xFF0B0C10)))
+        }
     }
 }

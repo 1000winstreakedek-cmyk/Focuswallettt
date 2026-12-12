@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -38,6 +39,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -48,6 +50,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -87,10 +90,11 @@ class MainActivity : ComponentActivity() {
         ContextCompat.startForegroundService(this, Intent(this, FocusService::class.java))
     }
 
-    private fun stopFocus() {
+    private fun stopFocus(): Int {
         stopService(Intent(this, FocusService::class.java))
-        val earned = Wallet.balance(this) - Wallet.sessionBal(this)
+        val earned = (Wallet.balance(this) - Wallet.sessionBal(this)).coerceAtLeast(0)
         if (earned > 0) Wallet.log(this, earned, "Fokus seansı")
+        return earned
     }
 
     @Composable
@@ -102,6 +106,8 @@ class MainActivity : ComponentActivity() {
         var focusing by remember { mutableStateOf(false) }
         var a11y by remember { mutableStateOf(false) }
         var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+        var real by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+        var withdrawInit by remember { mutableIntStateOf(15) }
         val apps = remember { loadApps() }
         val notifPerm = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -111,13 +117,14 @@ class MainActivity : ComponentActivity() {
             if (Build.VERSION.SDK_INT >= 33) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
             while (true) {
                 now = System.currentTimeMillis()
+                real = SystemClock.elapsedRealtime()
                 credits = Wallet.balance(ctx)
                 focusing = FocusService.running
                 a11y = a11yOn()
                 leftMin = if (Wallet.isUnlocked(ctx))
                     ((Wallet.unlockUntil(ctx) - now) / 60_000L).toInt() + 1
                 else 0
-                delay(500)
+                delay(250)
             }
         }
 
@@ -132,12 +139,21 @@ class MainActivity : ComponentActivity() {
                 onA11y = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
             )
             Tab.Focus -> FocusScreen(
-                credits, Wallet.sessionStart(ctx), now, Wallet.sessionBal(ctx), focusing,
-                onStop = { stopFocus(); tab = Tab.Home },
+                credits, Wallet.sessionStart(ctx), now, real, Wallet.sessionBal(ctx), focusing,
+                onStop = {
+                    val earned = stopFocus()
+                    if (earned > 0) {
+                        withdrawInit = earned.coerceAtMost(999)
+                        tab = Tab.Withdraw
+                    } else {
+                        Toast.makeText(ctx, "Bu seansda kredit qazanılmadı", Toast.LENGTH_SHORT).show()
+                        tab = Tab.Home
+                    }
+                },
                 onBack = { tab = Tab.Home }
             )
             Tab.Withdraw -> WithdrawScreen(
-                credits,
+                credits, withdrawInit,
                 onClose = { tab = Tab.Home },
                 onConfirm = { m ->
                     val e = Wallet.spend(ctx, m)
@@ -196,32 +212,93 @@ fun HomeScreen(
 
 @Composable
 fun FocusScreen(
-    credits: Int, startedAt: Long, now: Long, sessionBal: Int, running: Boolean,
+    credits: Int, startedAt: Long, now: Long, real: Long, sessionBal: Int, running: Boolean,
     onStop: () -> Unit, onBack: () -> Unit
 ) {
+    // Fokus ekranı açıq olanda ekran sönməsin ki, animasiya görünsün
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        view.keepScreenOn = true
+        onDispose { view.keepScreenOn = false }
+    }
+
+    val phase = FocusState.phase
+    val lost = FocusState.minuteLost
+    val warnSec = ceil((FocusState.warnEnd - real).coerceAtLeast(0L) / 1000.0).toInt().coerceAtLeast(1)
+    val frac = if (running) ((real - FocusState.minuteStart).coerceAtLeast(0L) % 60_000L) / 60_000f else 0f
     val sec = if (running && startedAt > 0) ((now - startedAt) / 1000).coerceAtLeast(0) else 0L
-    Page(glow = true) {
+    val alert = running && phase != FocusState.IDLE
+
+    Page(glow = true, glowColor = if (alert) Color(0x66FF3B5C) else Color(0x66127A8C)) {
         Header("Fokus", left = "←", onLeft = onBack)
         Spacer(Modifier.weight(1f))
-        Text(
-            clock(sec), Modifier.align(Alignment.CenterHorizontally),
-            color = Color.White, fontSize = 72.sp, fontWeight = FontWeight.Bold
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "Ekran vaxtı qazanılır…", Modifier.align(Alignment.CenterHorizontally),
-            color = Color(0xFFD0D0D8), fontSize = 16.sp
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "+${(credits - sessionBal).coerceAtLeast(0)} kredit bu seansda",
-            Modifier.align(Alignment.CenterHorizontally), color = Muted, fontSize = 13.sp
-        )
+        if (alert) {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                PhoneShake(Pink, phase == FocusState.WARN)
+            }
+            Spacer(Modifier.height(24.dp))
+            if (phase == FocusState.WARN) {
+                Text(
+                    "Telefonu burax!", Modifier.fillMaxWidth(), color = Color.White,
+                    fontSize = 34.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center
+                )
+                Text(
+                    "$warnSec", Modifier.fillMaxWidth(), color = Pink,
+                    fontSize = 64.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center
+                )
+                Text(
+                    "Yerə qoy, yoxsa bu dəqiqənin krediti itəcək.", Modifier.fillMaxWidth(),
+                    color = Muted, fontSize = 14.sp, textAlign = TextAlign.Center
+                )
+            } else {
+                Text(
+                    "Bu dəqiqənin krediti itdi", Modifier.fillMaxWidth(), color = Color.White,
+                    fontSize = 26.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Telefonu burax və yerə qoy. Növbəti dəqiqə yenidən sayılacaq.",
+                    Modifier.fillMaxWidth(), color = Muted, fontSize = 14.sp, textAlign = TextAlign.Center
+                )
+            }
+        } else {
+            Text(
+                clock(sec), Modifier.align(Alignment.CenterHorizontally),
+                color = Color.White, fontSize = 72.sp, fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Ekran vaxtı qazanılır…", Modifier.align(Alignment.CenterHorizontally),
+                color = Color(0xFFD0D0D8), fontSize = 16.sp
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "+${(credits - sessionBal).coerceAtLeast(0)} kredit bu seansda",
+                Modifier.align(Alignment.CenterHorizontally), color = Muted, fontSize = 13.sp
+            )
+            Spacer(Modifier.height(16.dp))
+            Box(
+                Modifier.fillMaxWidth(0.6f).height(4.dp).align(Alignment.CenterHorizontally)
+                    .clip(CircleShape).background(Color(0x33FFFFFF))
+            ) {
+                Box(
+                    Modifier.fillMaxWidth(frac).fillMaxHeight()
+                        .background(if (lost) Pink else Color.White)
+                )
+            }
+            if (lost) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Bu dəqiqə itib", Modifier.align(Alignment.CenterHorizontally),
+                    color = Pink, fontSize = 13.sp
+                )
+            }
+        }
         Spacer(Modifier.weight(1f))
         MetalCard(credits)
         Spacer(Modifier.height(14.dp))
         Text(
-            "Telefonu masaya qoy. Hərəkət olan dəqiqə sayılmır.",
+            "Telefonu masaya qoy. Qaldırsan 5 saniyə titrəyəcək, buraxmasan dəqiqə itəcək.",
             Modifier.fillMaxWidth(), color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(14.dp))
@@ -233,9 +310,9 @@ fun FocusScreen(
 // ───────────────────────── Xərclə ─────────────────────────
 
 @Composable
-fun WithdrawScreen(credits: Int, onClose: () -> Unit, onConfirm: (Int) -> String?) {
+fun WithdrawScreen(credits: Int, initial: Int, onClose: () -> Unit, onConfirm: (Int) -> String?) {
     val ctx = LocalContext.current
-    var minutes by remember { mutableIntStateOf(15) }
+    var minutes by remember(initial) { mutableIntStateOf(initial) }
     var fresh by remember { mutableStateOf(true) }
     Page {
         Header("Xərclə", "Balans: $credits kredit", left = "×", onLeft = onClose)
