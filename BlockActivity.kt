@@ -5,39 +5,59 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 class BlockActivity : ComponentActivity() {
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = goHome()
         })
         setContent {
-            MaterialTheme {
-                Column(
-                    Modifier.fillMaxSize().padding(24.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text("Bu tətbiq bloklanıb", style = MaterialTheme.typography.headlineSmall)
-                    Spacer(Modifier.height(8.dp))
-                    Text("Kredi: ${Wallet.balance(this@BlockActivity)}")
-                    Spacer(Modifier.height(24.dp))
-                    Button(onClick = {
-                        if (Wallet.spend(this@BlockActivity, 5)) finish()
-                        else Toast.makeText(this@BlockActivity, "Kredit çatmır", Toast.LENGTH_SHORT).show()
-                    }) { Text("5 dəq aç (5 kredi)") }
-                    OutlinedButton(onClick = {
-                        startActivity(Intent(this@BlockActivity, MainActivity::class.java))
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                val ctx = this@BlockActivity
+                Page(glow = true) {
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "Bloklanıb", Modifier.align(Alignment.CenterHorizontally),
+                        color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Kredi xərclə və ya fokusla qazan",
+                        Modifier.align(Alignment.CenterHorizontally), color = Muted, fontSize = 14.sp
+                    )
+                    Spacer(Modifier.height(28.dp))
+                    MetalCard(Wallet.balance(ctx))
+                    Spacer(Modifier.weight(1f))
+                    Pill("5 dəq aç (5 kredit)") {
+                        val e = Wallet.spend(ctx, 5)
+                        if (e == null) finish() else Toast.makeText(ctx, e, Toast.LENGTH_SHORT).show()
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Pill("Fokusa başla", filled = false) {
+                        startActivity(Intent(ctx, MainActivity::class.java))
                         finish()
-                    }) { Text("Fokusa başla") }
-                    TextButton(onClick = { goHome() }) { Text("Ana ekran") }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Pill("Ana ekran", filled = false) { goHome() }
+                    Spacer(Modifier.height(16.dp))
                 }
             }
         }
